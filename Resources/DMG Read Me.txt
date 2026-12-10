@@ -1,4 +1,4 @@
-NOIR Media Player for macOS — Apple Silicon preview, build 5
+NOIR Media Player for macOS — 1.0.11 (build 6), Apple Silicon preview
 
 Drag NOIR Media Player into Applications, then open it.
 Requires an Apple Silicon Mac (M1 or later); the deployment target is macOS 13.
@@ -18,9 +18,9 @@ Network stream: Command-L. Disc: Command-D. Eject: Command-E.
 Space: play/pause. F: fullscreen. P: mini player. S: snapshot.
 I: inspector. B: queue.
 
-Build 5 fixes retry after AACS setup, partitioned-disc release, key-only AACS
-configuration validation, and normal end-of-file handling when UI polling is
-delayed. It retains build 4's Blu-ray runtime and disc-menu mouse support.
+Build 6 preserves volume, mute and playback speed during startup. It also fixes
+playlist and caption parsing, bookmark recovery, and shuffle history after
+removing a track.
 Regression tests use synthetic media and mock eject adapters. The prior build
 was also checked with a physical Blu-ray; a broader drive/disc matrix and older
 macOS versions still need testing. BD-J menus may require Java; BD+ and UHD

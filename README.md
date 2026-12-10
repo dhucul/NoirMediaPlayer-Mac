@@ -5,6 +5,9 @@ the Windows DVD, video, audio and network-stream player. The application and eve
 playback library contain **arm64 only**. The deployment target is macOS 13 or later;
 the current preview was exercised on macOS 27.2, not on every older supported release.
 
+The current Mac installer is **1.0.11 (build 6)**. It includes fixes for playback
+startup, playlists, captions, bookmarks and shuffle history.
+
 ## Playback architecture
 
 AppKit provides the desktop interface. AVFoundation is the preferred engine for supported
