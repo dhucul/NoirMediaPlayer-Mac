@@ -61,7 +61,11 @@ static int create_player(NVLC *v,int hardware,int rotation) {
     // LibVLC 3 reports INPUT_EVENT_DEAD as Ended even after an error. Latch
     // EncounteredError (0x10a) so a missed Playing poll is never an error heuristic.
     void *events=FN(v,"media_player_event_manager",void *,void *)(v->player);
-    if(FN(v,"event_attach",int,void *,int,void (*)(const void *,void *),void *)(events,0x10a,input_error,v) != 0) return -1;
+    if(!events || FN(v,"event_attach",int,void *,int,void (*)(const void *,void *),void *)(events,0x10a,input_error,v) != 0) {
+        FN(v,"media_player_release",void,void *)(v->player);
+        v->player = NULL;
+        return -1;
+    }
     FN(v,"media_player_set_nsobject",void,void *,void *)(v->player,v->view);
     FN(v,"audio_set_volume",int,void *,int)(v->player,v->volume);
     FN(v,"audio_set_mute",void,void *,int)(v->player,v->muted);
@@ -123,7 +127,7 @@ void nvlc_aspect(NVLC *v,const char *a) { PLAYER_OR(v,); FN(v,"video_set_aspect_
 void nvlc_chapter(NVLC *v,int c) { PLAYER_OR(v,); FN(v,"media_player_set_chapter",void,void *,int)(v->player,c); }
 void nvlc_navigate(NVLC *v,unsigned d) { PLAYER_OR(v,); FN(v,"media_player_navigate",void,void *,unsigned)(v->player,d); }
 void nvlc_track(NVLC *v,int s,int i) { PLAYER_OR(v,); if(s) FN(v,"video_set_spu",int,void *,int)(v->player,i); else FN(v,"audio_set_track",int,void *,int)(v->player,i); }
-int nvlc_subtitle(NVLC *v,const char *u) { PLAYER_OR(v,-1); return FN(v,"media_player_add_slave",int,void *,unsigned,const char *,int)(v->player,0,u,1); }
+int nvlc_subtitle(NVLC *v,const char *u) { PLAYER_OR(v,-1); return FN(v,"media_player_add_slave",int,void *,unsigned,const char *,bool)(v->player,0,u,true); }
 int nvlc_snapshot(NVLC *v,const char *p) { PLAYER_OR(v,-1); return FN(v,"video_take_snapshot",int,void *,unsigned,const char *,unsigned,unsigned)(v->player,0,p,0,0); }
 NVLCState nvlc_state(NVLC *v) {
     NVLCState s = {0}; if(!v || !v->player) return s;

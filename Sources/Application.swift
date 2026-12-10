@@ -19,6 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     var vacatedIndex: Int?
     var savedFrame: NSRect?, savedMinimum: NSSize?
     var smokeRunner: SmokeRunner?
+    private let sourceQueue = DispatchQueue(label: "com.noirmediaplayer.sources", qos: .userInitiated)
+    private var sourceGeneration = 0
     var keyDownload: KeyDownload?
     var discEjector = DiscEjector()
     var ejectOperation: UUID?
@@ -39,7 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         ui.speed.selectItem(at:Preferences.rates.firstIndex(of:preferences.rate) ?? 3)
         hub.settings = preferences; hub.update = { [weak self] in self?.updated($0) }; hub.notice = { [weak self] in self?.showNotice($0) }
         buildMenu(); filter(); updated(PlaybackInfo())
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { [weak self] e in self?.key(e) ?? e }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { [weak self] event in
+            guard let self else { return event }
+            return self.key(event)
+        }
         timer = Timer.scheduledTimer(withTimeInterval:0.25,repeats:true) { [weak self] _ in self?.hub.poll() }
         window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
         let args = CommandLine.arguments
@@ -59,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     func application(_ application: NSApplication, open urls: [URL]) { open(urls) }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        sourceGeneration += 1
         bookmark(); preferences.save(); timer?.invalidate(); if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         hub.shutdown { NSApp.reply(toApplicationShouldTerminate:true) }; return .terminateLater
     }
@@ -124,7 +130,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         case "sidebar": ui.showSidebar.toggle(); ui.needsLayout = true
         case "save": savePlaylist()
         case "remove": removeSelected()
-        case "clear": bookmark(); hub.stop(); queue = []; current = nil; vacatedIndex = nil; history = []; shuffleBag = []; filter()
+        case "clear":
+            sourceGeneration += 1
+            bookmark(); queue = []; current = nil; vacatedIndex = nil
+            history = []; shuffleBag = []; shuffleSeen = []; hub.stop(); filter()
         case "settings": settings()
         case "snapshots": revealSnapshots()
         case "about": alert("NOIR Media Player for macOS","Apple Silicon · macOS 13 or later\nNative AVFoundation playback with VLC 3.0.23 compatibility fallback.\nPort of dhucul/NoirMediaPlayer 1.0.10.")
@@ -158,7 +167,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         var preferred = active.map { [$0] } ?? []
         if filtered.indices.contains(ui.table.selectedRow) { preferred.append(queue[filtered[ui.table.selectedRow]]) }
         let sources = preferred
-        let playbackSource = hub.source
+        let playbackSource = hub.backend == .none ? nil : hub.source
+        var submitted = false
         showNotice("Finding optical disc…")
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             let devices = ejector.targets(preferred:sources)
@@ -172,6 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
                 }
                 let release: ()->Void = { [weak self] in
                     guard let self,self.ejectOperation == operation else { return }
+                    submitted = true
                     self.showNotice("Ejecting \(device.title)…")
                     DispatchQueue.global(qos:.userInitiated).async { [weak self] in
                         let result = Result { try ejector.eject(device) }
@@ -204,7 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
             }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+40) { [weak self] in
-            guard let self,self.ejectOperation == operation else { return }
+            guard let self,self.ejectOperation == operation, !submitted else { return }
             self.finishEject(operation); self.alert("Cannot eject disc","Playback or the optical drive did not finish releasing the disc. Close other apps using this disc and try again.")
         }
     }
@@ -224,17 +235,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     func open(_ urls: [URL]) {
         // Caption files are never queue entries; they attach to the playing (or newly opened) source.
         let (media,captions) = Self.splitCaptions(urls)
-        if media.isEmpty && !captions.isEmpty {
-            guard hub.backend != .none else { showNotice("Open media before loading subtitles"); return }
-            captions.forEach(hub.loadSubtitle); return
-        }
+        guard !urls.isEmpty else { return }
+        guard ejectOperation == nil else { showNotice("Wait for disc ejection to finish"); return }
+        let generation = sourceGeneration
         showNotice("Reading sources…")
-        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
+        sourceQueue.async { [weak self] in
             let result = Result { try SourceReader.sources(media) }
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.sourceGeneration == generation else { return }
+                guard self.ejectOperation == nil else { self.showNotice("Wait for disc ejection to finish"); return }
                 switch result {
-                case .success(let sources): self.add(sources); if self.hub.backend != .none { captions.forEach(self.hub.loadSubtitle) }
+                case .success(let sources):
+                    if !media.isEmpty {
+                        self.add(sources)
+                        guard !sources.isEmpty else { return }
+                    }
+                    if !captions.isEmpty {
+                        guard self.hub.backend != .none else { self.showNotice("Open media before loading subtitles"); return }
+                        captions.forEach(self.hub.loadSubtitle)
+                    }
                 case .failure(let error): self.alert("Cannot open source",error.localizedDescription)
                 }
             }
@@ -248,8 +267,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         guard ejectOperation == nil else { showNotice("Wait for disc ejection to finish"); return }
         guard !sources.isEmpty else { showNotice("No playable media found"); return }
         var first: Int?
+        var indices: [String: Int] = [:]
+        for (index, queued) in queue.enumerated() where indices[queued.identity] == nil { indices[queued.identity] = index }
         for source in sources {
-            if let existing = queue.firstIndex(where: { $0.identity == source.identity }) { if first == nil { first = existing }; continue }
+            let identity = source.identity
+            if let existing = indices[identity] { if first == nil { first = existing }; continue }
+            indices[identity] = queue.count
             if first == nil { first = queue.count }; queue.append(source)
         }
         shuffleBag = []; shuffleSeen = []; filter(); if let first { play(first) }
@@ -277,7 +300,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
             play(max(0,position == nil ? index : index-1)); return
         }
         if preferences.shuffle {
-            shuffleBag.removeAll { id in !queue.contains(where: { $0.id == id }) || id == current }
+            let queued = Set(queue.map(\.id))
+            shuffleBag.removeAll { !queued.contains($0) || $0 == current }
             if shuffleBag.isEmpty {
                 var candidates = queue.map(\.id).filter { !shuffleSeen.contains($0) && $0 != current }
                 if candidates.isEmpty {
@@ -336,9 +360,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     @objc func playSelection() { let row = ui.table.selectedRow; if filtered.indices.contains(row) { play(filtered[row]) } }
     func removeSelected() {
         let row = ui.table.selectedRow; guard filtered.indices.contains(row) else { return }; let index = filtered[row]
+        let removedID = queue[index].id
+        history.removeAll { $0 == removedID }
+        shuffleBag.removeAll { $0 == removedID }
+        shuffleSeen.remove(removedID)
         if queue[index].id == current { bookmark(); hub.stop(); current = nil; vacatedIndex = index }
         else if let vacated = vacatedIndex, index < vacated { vacatedIndex = vacated-1 }
-        queue.remove(at:index); filter()
+        queue.remove(at:index); filter(); updated(hub.info)
     }
     @objc func seekChanged() { hub.seek(ui.timeline.doubleValue/1000*hub.info.duration) }
     @objc func volumeChanged() { preferences.volume = ui.volume.doubleValue; hub.settings = preferences; hub.setVolume(); preferences.save() }
@@ -411,7 +439,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         case 121: perform("next"); return nil
         case 53: if window.styleMask.contains(.fullScreen) { window.toggleFullScreen(nil) } else if ui.compact { toggleCompact() }; return nil
         case 36: if active?.disc == true { hub.navigate(0) } else { playSelection() }; return nil
-        case 51,117: if window.firstResponder === ui.table { removeSelected(); return nil }
+        case 51,117: if window.firstResponder === ui.table { perform("remove"); return nil }
         default: break
         }
         if let action = [" ":"play","f":"fullscreen","p":"compact","m":"mute","s":"snapshot","v":"subtitle","r":"repeat","h":"shuffle","i":"inspector","b":"sidebar"][chars] { perform(action); return nil }
@@ -466,13 +494,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     func downloadKeys() {
         guard keyDownload==nil else { return }; settingsPopover?.close(); showNotice("Downloading AACS key database…")
         let download=KeyDownload { [weak self] result in
-            guard let self else { return }; self.keyDownload=nil
+            guard let self else { return }
             DispatchQueue.global(qos:.utility).async {
                 let installed=Result { ()->Void in
                     let data=try AacsKeys.database(result.get()); try FileManager.default.createDirectory(at:AacsKeys.folder,withIntermediateDirectories:true)
                     try data.write(to:AacsKeys.folder.appendingPathComponent("KEYDB.cfg"),options:.atomic)
                 }
-                DispatchQueue.main.async { switch installed { case .success: self.showNotice("AACS key database installed"); case .failure(let error): self.alert("Cannot download AACS keys",error.localizedDescription) } }
+                DispatchQueue.main.async { self.keyDownload = nil; switch installed { case .success: self.showNotice("AACS key database installed"); case .failure(let error): self.alert("Cannot download AACS keys",error.localizedDescription) } }
             }
         }; keyDownload=download; download.start()
     }

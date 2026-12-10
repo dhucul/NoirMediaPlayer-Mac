@@ -96,11 +96,17 @@ final class PlaybackHub: @unchecked Sendable {
     private var audioGroup: AVMediaSelectionGroup?, subtitleGroup: AVMediaSelectionGroup?
     private var chapters: [Double] = []
     private var nativeLoaded = false, endedToken: NSObjectProtocol?
+    private var pendingCompatibilitySeek: Double?
     private var resume: Double?, desiredPaused = false, nativeEnded = false, audioOff = false
     private var pendingAudio: Int?, pendingSubtitle: Int?
     private var pendingAudioName: String?, pendingSubtitleName: String?
     private var compatibilityAudioID: Int?, compatibilitySubtitleID: Int?
     private var imageGenerator: AVAssetImageGenerator?, snapshotCompletion: ((Result<Void,Error>)->Void)?
+    private var failedEndToken: NSObjectProtocol?
+    private func removeItemObservers() {
+        if let endedToken { NotificationCenter.default.removeObserver(endedToken); self.endedToken = nil }
+        if let failedEndToken { NotificationCenter.default.removeObserver(failedEndToken); self.failedEndToken = nil }
+    }
     private var terminated = false
     private var mouseMonitor: Any?
     private var nativeCaption: CaptionFile?
@@ -129,13 +135,14 @@ final class PlaybackHub: @unchecked Sendable {
     func open(_ source: MediaSource, settings: Preferences, time: Double = 0, paused: Bool = false, forceCompatibility: Bool = false, preserveChoices: Bool = false) {
         generation += 1; let token = generation
         self.source = source; self.settings = settings; opening = Date(); resume = time > 0 ? time : nil
+        pendingCompatibilitySeek = nil
         desiredPaused = paused; nativeEnded = false; audioOff = false; nativeLoaded = false
         info = PlaybackInfo(); info.status = "Opening…"; update?(info)
         cancelSnapshot("Playback changed before the snapshot was saved.")
         metadataTask?.cancel(); player.pause(); player.replaceCurrentItem(with:nil); item = nil; asset = nil
         audioGroup = nil; subtitleGroup = nil; chapters = []; nativeCaption = nil; embeddedCaptions = nil
         if !preserveChoices { externalSubtitles = []; selectedExternal = nil; pendingAudio = nil; pendingSubtitle = nil; pendingAudioName = nil; pendingSubtitleName = nil; compatibilityAudioID = nil; compatibilitySubtitleID = nil }
-        if let endedToken { NotificationCenter.default.removeObserver(endedToken); self.endedToken = nil }
+        removeItemObservers()
         surface.caption.isHidden = true; surface.empty.isHidden = true
         surface.rotation = rotation; surface.aspect = aspect; surface.needsLayout = true
         let storage = self.storage
@@ -154,9 +161,17 @@ final class PlaybackHub: @unchecked Sendable {
                     let item = AVPlayerItem(asset:asset); self.item = item
                     let output=AVPlayerItemLegibleOutput(); let observer=NativeCaptionObserver(); self.embeddedCaptions=observer
                     output.setDelegate(observer,queue:.main); item.add(output)
-                    self.endedToken = NotificationCenter.default.addObserver(forName:.AVPlayerItemDidPlayToEndTime,object:item,queue:.main) { [weak self] _ in self?.nativeEnded = true }
-                    self.player.replaceCurrentItem(with:item); self.player.volume = Float(settings.volume/100); self.player.isMuted = settings.muted
-                    if !self.desiredPaused { self.player.playImmediately(atRate:Float(settings.rate)) }
+                    self.endedToken = NotificationCenter.default.addObserver(forName:.AVPlayerItemDidPlayToEndTime,object:item,queue:.main) { [weak self] _ in
+                        guard let self, self.generation == token else { return }
+                        self.nativeEnded = true
+                    }
+                    self.failedEndToken = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] event in
+                        guard let self, self.generation == token else { return }
+                        let error = event.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                        self.fallback(error?.localizedDescription ?? "Native playback stopped before the end")
+                    }
+                    self.player.replaceCurrentItem(with:item); self.setVolume()
+                    if !self.desiredPaused { self.player.playImmediately(atRate:Float(self.settings.rate)) }
                     let audio = try? await asset.loadMediaSelectionGroup(for:.audible)
                     let subtitles = try? await asset.loadMediaSelectionGroup(for:.legible)
                     let groups = try? await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages:Locale.preferredLanguages)
@@ -180,7 +195,7 @@ final class PlaybackHub: @unchecked Sendable {
         let source = self.source!.playbackURL.absoluteString, hardware = settings.hardwareDecoding, rotation = self.rotation
         let discRoot = self.source!.playbackURL.scheme == "bluray" && self.source!.localDiscURL != nil ? URL(fileURLWithPath:self.source!.playbackURL.path) : nil
         let storage = self.storage
-        let start = Int64((resume ?? 0)*1000), paused = desiredPaused, volume = Int32(settings.volume), muted = settings.muted
+        let start = playbackMilliseconds(resume ?? 0) ?? 0, paused = desiredPaused, volume = Int32(settings.volume), muted = settings.muted
         vlcQueue.async { [weak self] in
             // Match Windows: reject missing protection prerequisites before
             // libbluray opens the physical drive or starts authentication.
@@ -277,7 +292,12 @@ final class PlaybackHub: @unchecked Sendable {
                         if !audio.isEmpty { self.compatibilityAudioID = self.info.audioID }
                         if !subtitles.isEmpty { self.compatibilitySubtitleID = self.info.subtitleID }
                         if !self.nativeLoaded {
-                            self.nativeLoaded = true; self.resume = nil; self.setRate(self.settings.rate); self.setAspect(self.aspect)
+                            self.nativeLoaded = true; self.resume = nil
+                            if let target = self.pendingCompatibilitySeek {
+                                self.pendingCompatibilitySeek = nil
+                                self.seek(target)
+                            }
+                            self.setRate(self.settings.rate); self.setAspect(self.aspect)
                             // A paused handoff must first present a decoded frame. Pausing
                             // immediately at VLC's Playing event can leave an empty vout.
                             DispatchQueue.main.asyncAfter(deadline:.now()+0.2) { [weak self] in
@@ -324,7 +344,12 @@ final class PlaybackHub: @unchecked Sendable {
     func seek(_ time: Double) {
         guard time.isFinite, backend != .none else { return }
         let target = max(0,info.duration > 0 ? min(time,info.duration) : time)
-        guard backend == .native else { command { nvlc_seek($0,Int64(target*1000)) }; return }
+        guard let milliseconds = playbackMilliseconds(target) else { return }
+        guard backend == .native else {
+            if nativeLoaded { command { nvlc_seek($0, milliseconds) } }
+            else { pendingCompatibilitySeek = target; resume = target }
+            return
+        }
         // Before the item is ready, a user seek replaces the pending resume position instead of being lost.
         guard nativeLoaded else { resume = target; return }
         // AVPlayer pauses itself at the end of an item. Resume after the seek lands unless the user paused.
@@ -391,6 +416,8 @@ final class PlaybackHub: @unchecked Sendable {
         if backend == .native, let asset {
             guard imageGenerator == nil else { completion(.failure(NoirError.message("A snapshot is already being saved."))); return }
             let generator = AVAssetImageGenerator(asset:asset); generator.appliesPreferredTrackTransform = true
+            // Preserve aspect ratio and limit decoded dimensions before composition.
+            generator.maximumSize = CGSize(width: 8192, height: 8192)
             generator.requestedTimeToleranceBefore = CMTime(seconds:0.15,preferredTimescale:600); generator.requestedTimeToleranceAfter = generator.requestedTimeToleranceBefore
             imageGenerator = generator; snapshotCompletion = completion; let token = generation, rotation = rotation
             let caption = nativeCaption?.text(at:info.time) ?? embeddedCaptions?.text ?? ""
@@ -400,7 +427,7 @@ final class PlaybackHub: @unchecked Sendable {
                     guard token == self.generation else { completion(.failure(NoirError.message("Playback changed before the snapshot was saved."))); return }
                     guard let image else { completion(.failure(error ?? NoirError.message("Snapshot unavailable."))); return }
                     do {
-                        let bitmap = Self.compose(image,rotation:rotation,caption:caption)
+                        let bitmap = try Self.compose(image,rotation:rotation,caption:caption)
                         guard let data = bitmap.representation(using:.png,properties:[:]) else { throw NoirError.message("Cannot encode snapshot.") }
                         try data.write(to:url,options:.atomic); completion(.success(()))
                     } catch { completion(.failure(error)) }
@@ -422,7 +449,7 @@ final class PlaybackHub: @unchecked Sendable {
                             // LibVLC 3 snapshots are taken before its display transform.
                             if rotation != 0, let cg = image.cgImage(forProposedRect:nil,context:nil,hints:nil) {
                                 do {
-                                    guard let data = Self.compose(cg,rotation:rotation,caption:"").representation(using:.png,properties:[:]) else { throw NoirError.message("Cannot rotate snapshot.") }
+                                    guard let data = try Self.compose(cg,rotation:rotation,caption:"").representation(using:.png,properties:[:]) else { throw NoirError.message("Cannot rotate snapshot.") }
                                     try data.write(to:url,options:.atomic)
                                 } catch { completion(.failure(error)); return }
                             }
@@ -445,11 +472,14 @@ final class PlaybackHub: @unchecked Sendable {
         guard let generator = imageGenerator, let completion = claimSnapshot(generator) else { return }
         generator.cancelAllCGImageGeneration(); completion(.failure(NoirError.message(reason)))
     }
-    static func compose(_ image: CGImage, rotation: Int, caption: String) -> NSBitmapImageRep {
+    static func compose(_ image: CGImage, rotation: Int, caption: String) throws -> NSBitmapImageRep {
         let swapped = rotation%180 != 0, w = swapped ? image.height : image.width, h = swapped ? image.width : image.height
-        let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:w,pixelsHigh:h,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
-        NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep:bitmap)
-        let context = NSGraphicsContext.current!.cgContext
+        // Four 8-bit channels per pixel. Bound the additional composition buffer.
+        guard w > 0, h > 0, w <= (64 * 1024 * 1024) / h else { throw NoirError.message("Snapshot exceeds the pixel limit.") }
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:w,pixelsHigh:h,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0),
+              let graphics = NSGraphicsContext(bitmapImageRep: bitmap) else { throw NoirError.message("Insufficient resources for snapshot.") }
+        NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = graphics
+        let context = graphics.cgContext
         context.translateBy(x:CGFloat(w)/2,y:CGFloat(h)/2); context.rotate(by:-CGFloat(rotation)*CGFloat.pi/180)
         context.draw(image,in:CGRect(x:-image.width/2,y:-image.height/2,width:image.width,height:image.height))
         context.rotate(by:CGFloat(rotation)*CGFloat.pi/180); context.translateBy(x:-CGFloat(w)/2,y:-CGFloat(h)/2)
@@ -461,6 +491,9 @@ final class PlaybackHub: @unchecked Sendable {
         NSGraphicsContext.restoreGraphicsState(); return bitmap
     }
     func stop(completion: (()->Void)? = nil) {
+        removeItemObservers()
+        nativeCaption = nil; embeddedCaptions = nil; audioGroup = nil; subtitleGroup = nil
+        chapters = []; externalSubtitles = []; selectedExternal = nil
         generation += 1; metadataTask?.cancel(); cancelSnapshot("Playback stopped before the snapshot was saved.")
         let token = generation, storage = self.storage
         player.pause(); player.replaceCurrentItem(with:nil); item = nil; asset = nil; backend = .none; info = PlaybackInfo()

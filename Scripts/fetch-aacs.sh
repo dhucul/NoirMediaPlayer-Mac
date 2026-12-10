@@ -3,6 +3,7 @@
 # No Homebrew installation or global library changes are needed.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT/Scripts/fetch-verified.sh"
 BUILD_DIR="${NOIR_BUILD_DIR:-$ROOT/build}"
 CACHE="$BUILD_DIR/aacs-source"
 RUNTIME="$BUILD_DIR/aacs-runtime"
@@ -23,8 +24,7 @@ build() {
   local name="$1" version="$2" url="$3" hash="$4"
   shift 4
   local archive="$CACHE/$name-$version.tar.bz2"
-  if [[ ! -f "$archive" ]]; then curl --fail --location --proto '=https' --tlsv1.2 --output "$archive" "$url"; fi
-  printf '%s  %s\n' "$hash" "$archive" | shasum -a 256 -c -
+  fetch_verified "$url" "$archive" "$hash"
   rm -rf "$CACHE/$name-$version"
   tar -xf "$archive" -C "$CACHE"
   echo "Building $name $version for arm64 (log: $CACHE/$name-build.log)"

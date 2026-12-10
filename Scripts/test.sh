@@ -10,7 +10,10 @@ if [[ "$(cat "$BUILD_DIR/module-cache/.root" 2>/dev/null)" != "$BUILD_DIR" ]]; t
   rm -rf "$BUILD_DIR/module-cache"; mkdir -p "$BUILD_DIR/module-cache"; printf '%s' "$BUILD_DIR" > "$BUILD_DIR/module-cache/.root"
 fi
 xcrun swiftc -swift-version 5 -module-cache-path "$BUILD_DIR/module-cache" "$ROOT/Tests/MakeFixtures.swift" -o "$BUILD_DIR/MakeFixtures"
-"$BUILD_DIR/MakeFixtures" "$FIXTURES"
+python3 - "$BUILD_DIR/MakeFixtures" "$FIXTURES" <<'PYTHON'
+import subprocess, sys
+subprocess.run(sys.argv[1:], check=True, timeout=60)
+PYTHON
 python3 "$ROOT/Tests/make_matroska.py" "$FIXTURES"
 python3 - "$APP" "$FIXTURES" <<'PY'
 import json, os, subprocess, sys, threading, http.server, functools, re

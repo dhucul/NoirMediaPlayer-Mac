@@ -101,11 +101,28 @@ struct DiscEjector {
         process.standardOutput = output; process.standardError = output
         process.terminationHandler = { _ in finished.signal() }
         try process.run()
+        // Drain while the child is running. Retain just the diagnostic prefix.
+        let reader = DispatchQueue(label: "com.noirmediaplayer.eject-output")
+        final class Diagnostic: @unchecked Sendable { var data = Data() }
+        let diagnostic = Diagnostic()
+        reader.async {
+            var prefix = Data()
+            while let chunk = try? output.fileHandleForReading.read(upToCount: 4096), !chunk.isEmpty {
+                prefix.append(chunk.prefix(4096 - prefix.count))
+            }
+            diagnostic.data = prefix
+        }
         guard finished.wait(timeout:.now()+25) == .success else {
-            process.terminate()
+            if process.isRunning { process.terminate() }
+            if finished.wait(timeout:.now()+2) == .timedOut, process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                process.waitUntilExit()
+            }
             throw NoirError.message("The optical drive did not respond within 25 seconds. Close any other app using the disc and try again.")
         }
-        let message = String(decoding:output.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)
-        guard process.terminationStatus == 0 else { throw NoirError.message(message.isEmpty ? "macOS could not eject the optical disc." : message) }
+        guard process.terminationStatus == 0 else {
+            let message = reader.sync { String(decoding: diagnostic.data, as: UTF8.self) }.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw NoirError.message(message.isEmpty ? "macOS could not eject the optical disc." : message)
+        }
     }
 }

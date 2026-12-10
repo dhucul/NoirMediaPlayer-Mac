@@ -41,8 +41,8 @@ enum AacsKeys {
             throw NoirError.message("AACS key database is missing. Use Settings → Download AACS keys, or place a compatible KEYDB.cfg in \(folder.path).")
         }
         defer { try? file.close() }
-        let head = try file.read(upToCount:4*1024*1024) ?? Data()
-        guard !head.starts(with:[0x50,0x4b]),(0...min(3,head.count)).contains(where: { (try? database(Data(head.dropLast($0)))) != nil }) else {
+        let head = try file.read(upToCount:4*1024*1024 + 4) ?? Data()
+        guard !head.starts(with:[0x50,0x4b]),(try? database(head)) != nil else {
             throw NoirError.message("AACS KEYDB.cfg is compressed or invalid. Download or install a valid plaintext key database in Settings.")
         }
     }
@@ -51,8 +51,10 @@ enum AacsKeys {
         var data = input
         if input.starts(with:[0x50,0x4b]) { data = try unzip(input) }
         // Only the first 4 MB is inspected; when that cut splits a multi-byte character, drop its partial bytes.
-        let head = data.prefix(4*1024*1024), partial = head.count < data.count ? 3 : 0
-        let text = (0...partial).lazy.compactMap { String(data:head.dropLast($0),encoding:.utf8) }.first
+        var end = min(data.count, 4 * 1024 * 1024)
+        let boundary = min(data.count, end + 3)
+        while end < boundary && data[end] & 0xc0 == 0x80 { end += 1 }
+        let text = String(data: data.prefix(end), encoding: .utf8)
         guard !data.isEmpty, data.count <= 256*1024*1024, let text, !text.lowercased().contains("<html"), text.contains("|"),
               text.contains("=") || text.range(of:#"(?m)^[ \t]*\|[ \t]*(?:PK|DK|HC)[ \t]*\|"#,options:.regularExpression) != nil else {
             throw NoirError.message("The server did not return a valid plaintext KEYDB.cfg.")
@@ -84,8 +86,22 @@ enum AacsKeys {
         guard offset==end,matches.count==1 else { throw NoirError.message("The archive must contain exactly one KEYDB.cfg.") }
         let (flags,method,crc,compressed,size,local,name)=matches[0]
         guard flags&1==0,[0,8].contains(method),size>0,size<=256*1024*1024,compressed<=128*1024*1024,try u32(local)==0x04034b50,try u16(local+8)==method,try u16(local+6)==flags else { throw bad() }
+        if flags & 8 == 0 {
+            guard try u32(local+14) == crc, try u32(local+18) == compressed, try u32(local+22) == size else { throw bad() }
+        }
         let localName=try u16(local+26), localExtra=try u16(local+28), start=local+30+localName+localExtra
         guard start<=central,start+compressed<=central,local+30+localName<=data.count,String(data:data[(local+30)..<(local+30+localName)],encoding:.utf8)==name else { throw bad() }
+        if flags & 8 != 0 {
+            let descriptor = start + compressed
+            func matchesDescriptor(at offset: Int) throws -> Bool {
+                guard offset + 12 <= central else { return false }
+                return try u32(offset) == crc && u32(offset+4) == compressed && u32(offset+8) == size
+            }
+            if try !matchesDescriptor(at: descriptor) {
+                guard descriptor + 16 <= central, try u32(descriptor) == 0x08074b50,
+                      try matchesDescriptor(at: descriptor+4) else { throw bad() }
+            }
+        }
         let payload=Data(data[start..<(start+compressed)])
         if method==0 { guard payload.count==size,payload.withUnsafeBytes({ noir_crc32($0.baseAddress,UInt32(size)) })==UInt32(crc) else { throw bad() }; return payload }
         var result=Data(count:size)
@@ -99,14 +115,15 @@ final class KeyDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     init(completion: @escaping (Result<Data,Error>)->Void) { self.completion=completion }
     func start() {
         let config=URLSessionConfiguration.ephemeral; config.timeoutIntervalForRequest=60; config.timeoutIntervalForResource=60; config.httpAdditionalHeaders=["User-Agent":"NoirMediaPlayer/1.0 macOS"]
-        session=URLSession(configuration:config,delegate:self,delegateQueue:.main)
+        session=URLSession(configuration:config,delegate:self,delegateQueue:nil)
         session?.dataTask(with:URL(string:"https://fvonline-db.bplaced.net/fv_download.php?lang=eng")!).resume()
     }
-    private func finish(_ result: Result<Data,Error>) { guard !finished else { return }; finished=true; session?.invalidateAndCancel(); session=nil; completion(result) }
+    private func finish(_ result: Result<Data,Error>) { guard !finished else { return }; finished=true; session?.invalidateAndCancel(); session=nil; DispatchQueue.main.async { self.completion(result) } }
     func urlSession(_ session: URLSession,dataTask: URLSessionDataTask,didReceive response: URLResponse,completionHandler: @escaping (URLSession.ResponseDisposition)->Void) {
         guard let http=response as? HTTPURLResponse,(200...299).contains(http.statusCode),response.url?.scheme=="https",response.expectedContentLength<=128*1024*1024 else { completionHandler(.cancel); finish(.failure(NoirError.message("The key server returned an invalid or oversized response."))); return }; completionHandler(.allow)
     }
     func urlSession(_ session: URLSession,dataTask: URLSessionDataTask,didReceive newData: Data) {
+        guard !finished else { return }
         guard data.count+newData.count<=128*1024*1024 else { finish(.failure(NoirError.message("Key download exceeds 128 MB."))); return }; data.append(newData)
     }
     func urlSession(_ session: URLSession,task: URLSessionTask,willPerformHTTPRedirection response: HTTPURLResponse,newRequest request: URLRequest,completionHandler: @escaping (URLRequest?)->Void) {
